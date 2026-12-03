@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# OTB Universal Collector Installer v2.0.0{alt,etho,etica}
+# OTB Universal Collector Installer v3.0.0-universal
 
 import argparse
 import json
@@ -10,13 +10,84 @@ import subprocess
 import sys
 from pathlib import Path
 
-VERSION = "v2.0.0{alt,etho,etica}"
+VERSION = "v3.0.0-universal"
 
-NETWORKS = {
-    "alt": "2330",
-    "etica": "61803",
-    "etho": "1313114",
-}
+REGISTRY_URL = (
+    "https://nodelist.outsidethebox.top/api/v1/chains"
+)
+
+
+def load_chain_registry():
+    """Retrieve active, administrator-approved blockchains."""
+    import urllib.request
+
+    try:
+        with urllib.request.urlopen(
+            REGISTRY_URL, timeout=10
+        ) as response:
+            payload = response.read(65537)
+
+        if len(payload) > 65536:
+            raise ValueError("Registry response too large")
+
+        document = json.loads(payload)
+
+        if document.get("version") != 1:
+            raise ValueError("Unsupported registry version")
+
+        entries = document.get("chains")
+
+        if not isinstance(entries, dict) or not entries:
+            raise ValueError("Empty or invalid chain registry")
+
+        chains = {}
+
+        for identifier, entry in entries.items():
+            if not isinstance(identifier, str) or not re.fullmatch(
+                r"[a-z0-9_-]+", identifier
+            ):
+                raise ValueError("Invalid chain identifier")
+
+            if not isinstance(entry, dict):
+                raise ValueError("Invalid chain entry")
+
+            chain_id = entry.get("chain_id")
+            network_id = entry.get("network_id")
+
+            if not all(
+                isinstance(value, str) and value.isdecimal()
+                for value in (chain_id, network_id)
+            ):
+                raise ValueError(
+                    "Invalid chain/network IDs for " + identifier
+                )
+
+            network = entry.get("network")
+
+            if (
+                not isinstance(network, str)
+                or not network
+                or not network.isascii()
+                or not network.isalnum()
+            ):
+                raise ValueError(
+                    "Invalid observation network for " + identifier
+                )
+
+            chains[identifier] = {
+                "name": entry.get("name", identifier),
+                "network": network,
+                "chain_id": chain_id,
+                "network_id": network_id,
+            }
+
+        return chains
+
+    except Exception as exc:
+        raise RuntimeError(
+            "Cannot load approved chain registry: " + str(exc)
+        ) from exc
+
 
 RPC_CHECK = r'''
 import json
@@ -25,31 +96,49 @@ import sys
 
 ipc = sys.argv[1]
 
-request = json.dumps({
-    "jsonrpc": "2.0",
-    "method": "net_version",
-    "params": [],
-    "id": 1
-}).encode() + b"\n"
 
-with socket.socket(socket.AF_UNIX) as s:
-    s.settimeout(5)
-    s.connect(ipc)
-    s.sendall(request)
+def rpc_call(method):
+    request = json.dumps({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": [],
+        "id": 1
+    }).encode() + b"\n"
 
-    response = b""
-    while b"\n" not in response:
-        chunk = s.recv(4096)
-        if not chunk:
-            raise RuntimeError("IPC closed")
-        response += chunk
+    with socket.socket(socket.AF_UNIX) as s:
+        s.settimeout(5)
+        s.connect(ipc)
+        s.sendall(request)
 
-result = json.loads(response.split(b"\n", 1)[0])
+        response = b""
+        while b"\n" not in response:
+            chunk = s.recv(4096)
+            if not chunk:
+                raise RuntimeError("IPC closed")
+            response += chunk
+            if len(response) > 65536:
+                raise RuntimeError("IPC response too large")
 
-if result.get("error"):
-    raise RuntimeError(str(result["error"]))
+    result = json.loads(response.split(b"\n", 1)[0])
 
-print(result["result"])
+    if result.get("error"):
+        raise RuntimeError(str(result["error"]))
+
+    return result["result"]
+
+
+network_id = str(rpc_call("net_version"))
+chain_value = rpc_call("eth_chainId")
+
+if not isinstance(chain_value, str) or not chain_value.startswith("0x"):
+    raise RuntimeError("Invalid eth_chainId response")
+
+chain_id = str(int(chain_value, 16))
+
+print(json.dumps({
+    "network_id": network_id,
+    "chain_id": chain_id
+}))
 '''
 
 
@@ -112,24 +201,7 @@ def identify_service(service):
     datadir = option(args, "--datadir")
     network = option(args, "--networkid")
 
-    # Resolve tilde paths against the Geth service user's home,
-    # not the installer user's home (which may be root).
-    import pwd
-    service_home = Path(pwd.getpwnam(user).pw_dir)
-
-    def service_path(value):
-        if value == "~":
-            return str(service_home)
-        if value.startswith("~/"):
-            return str(service_home / value[2:])
-        return value
-
-    if datadir:
-        datadir = service_path(datadir)
-
     ipc = option(args, "--ipcpath")
-    if ipc:
-        ipc = service_path(ipc)
 
     if "--ipcdisable" in args:
         ipc = None
@@ -139,18 +211,9 @@ def identify_service(service):
     elif not ipc and datadir:
         ipc = str(Path(datadir) / "geth.ipc")
 
-    chain = next(
-        (
-            name for name, network_id in NETWORKS.items()
-            if network == network_id
-        ),
-        "unknown"
-    )
-
-    if chain == "unknown" and (
-        "--etica" in args or "geth-etica" in executable
-    ):
-        chain = "etica"
+    # Chain identity is determined by discover() using both
+    # live RPC identifiers and the approved registry.
+    chain = "unknown"
 
     return {
         "service": service,
@@ -192,7 +255,9 @@ def check_ipc(item):
             timeout=10
         ).strip()
 
-        return result, None
+        identity = json.loads(result)
+        item["actual_chain_id"] = identity["chain_id"]
+        return identity["network_id"], None
 
     except subprocess.CalledProcessError as exc:
         message = exc.stderr.strip().splitlines()
@@ -203,6 +268,8 @@ def check_ipc(item):
 
 
 def discover():
+    registry = load_chain_registry()
+
     units = systemctl(
         "list-unit-files",
         "--type=service",
@@ -226,28 +293,38 @@ def discover():
         try:
             item = identify_service(service)
 
-            if item:
-                item["actual_network"], item["error"] = (
-                    check_ipc(item)
-                )
+            if not item:
+                continue
 
-                for chain, network_id in NETWORKS.items():
-                    if item["actual_network"] == network_id:
-                        item["chain"] = chain
+            item["actual_chain_id"] = None
+            item["actual_network"], item["error"] = check_ipc(item)
 
-                found.append(item)
+            # Never trust executable names or Network ID alone.
+            item["chain"] = "unknown"
+
+            matches = [
+                identifier
+                for identifier, entry in registry.items()
+                if item["actual_chain_id"] == entry["chain_id"]
+                and item["actual_network"] == entry["network_id"]
+            ]
+
+            if len(matches) == 1:
+                item["chain"] = matches[0]
+            elif len(matches) > 1:
+                item["error"] = "Ambiguous blockchain identity"
+            elif not item["error"]:
+                item["error"] = "No approved registry match"
+
+            found.append(item)
 
         except Exception as exc:
             print("Discovery warning:", service, exc)
 
     return sorted(
         found,
-        key=lambda x: (
-            x["chain"],
-            x["service"]
-        )
+        key=lambda x: (x["chain"], x["service"])
     )
-
 
 
 def installation_plan():
@@ -256,15 +333,18 @@ def installation_plan():
     if os.geteuid() != 0:
         raise SystemExit("Run with sudo")
 
+    registry = load_chain_registry()
     found = []
 
     for item in discover():
-        expected = NETWORKS.get(item["chain"])
+        expected = registry.get(item["chain"])
 
         if (
             item["state"] == "active"
             and expected is not None
-            and item["actual_network"] == expected
+            and item.get("error") is None
+            and item.get("actual_chain_id") == expected["chain_id"]
+            and item["actual_network"] == expected["network_id"]
         ):
             found.append(item)
 
@@ -334,6 +414,7 @@ def installation_plan():
     print("Linux account:   ", item["user"])
     print("Primary group ID:", account.pw_gid)
     print("IPC socket:      ", item["ipc"])
+    print("Chain ID:        ", item["actual_chain_id"])
     print("Network ID:      ", item["actual_network"])
     print("Configuration:   ", config)
     print("Data directory:  ", data)
@@ -349,7 +430,9 @@ def installation_plan():
         "user": item["user"],
         "group_id": account.pw_gid,
         "ipc": item["ipc"],
+        "chain_id": item["actual_chain_id"],
         "network_id": item["actual_network"],
+        "network": registry[item["chain"]]["network"],
         "identity": identity,
         "config": str(config),
         "data": str(data),
@@ -472,15 +555,18 @@ def main():
     print("Mode: Read-only discovery")
     print()
 
+    registry = load_chain_registry()
     found = discover()
 
     for i, item in enumerate(found, 1):
-        expected = NETWORKS.get(item["chain"])
+        expected = registry.get(item["chain"])
 
         verified = (
             item["state"] == "active"
             and expected is not None
-            and item["actual_network"] == expected
+            and item.get("error") is None
+            and item.get("actual_chain_id") == expected["chain_id"]
+            and item["actual_network"] == expected["network_id"]
         )
 
         print("[%d] %s" % (i, item["service"]))
@@ -489,6 +575,7 @@ def main():
         print("    Linux user:", item["user"])
         print("    Datadir:", item["datadir"])
         print("    IPC:", item["ipc"])
+        print("    Chain ID:", item.get("actual_chain_id"))
         print("    Network ID:", item["actual_network"])
         print("    Verified:", verified)
 
@@ -502,8 +589,12 @@ def main():
         "Verified services:",
         sum(
             item["state"] == "active"
+            and registry.get(item["chain"]) is not None
+            and item.get("error") is None
+            and item.get("actual_chain_id")
+                == registry[item["chain"]]["chain_id"]
             and item["actual_network"]
-                == NETWORKS.get(item["chain"])
+                == registry[item["chain"]]["network_id"]
             for item in found
         )
     )
@@ -559,8 +650,31 @@ def installation_preflight(plan):
                 + str(path)
             )
 
-    if plan["network_id"] != NETWORKS[plan["chain"]]:
-        raise SystemExit("STOP: Blockchain network mismatch")
+    registry = load_chain_registry()
+    expected = registry.get(plan["chain"])
+
+    if expected is None:
+        raise SystemExit("STOP: Blockchain is not currently approved")
+
+    identity = {
+        "ipc": plan["ipc"],
+        "user": plan["user"],
+    }
+
+    actual_network, error = check_ipc(identity)
+
+    if error:
+        raise SystemExit("STOP: Geth IPC verification failed: " + error)
+
+    actual_chain_id = identity.get("actual_chain_id")
+
+    if (
+        actual_chain_id != expected["chain_id"]
+        or actual_network != expected["network_id"]
+        or plan["chain_id"] != actual_chain_id
+        or plan["network_id"] != actual_network
+    ):
+        raise SystemExit("STOP: Blockchain identity mismatch")
 
     for directory in (
         Path("/usr/local/lib/otb-collector"),
@@ -581,7 +695,8 @@ def installation_preflight(plan):
             print("Directory:", directory, "WILL CREATE")
 
     print("Geth user:", account.pw_name)
-    print("Network:", plan["network_id"], "OK")
+    print("Chain ID:", actual_chain_id, "OK")
+    print("Network ID:", actual_network, "OK")
     print("Installation paths: available")
     if needs_setup:
         print("Preflight: READY FOR AUTOMATIC SETUP")
@@ -627,16 +742,22 @@ def upgrade_shared_components():
             "3d1845308a1ca83748fbf117e1580b49def4d2a9bf988926ead1936a74e1842c",
             "bd7892f4e7c9a730553c091758f4c8080792486b9307c28ccab15f9a3336dd1e",
             "bf6ac6e6fb387688c25bb436ae8fe9d3d527317f29f09cfa19e2503e05c80b58",
+            "3dd5001c59bcc459b97932c6932df17a9ff0c802a345822ef8c3c5b617381b70",
+            "837f93d3376b0398958788ec85289daa92e914f571d669301a18884b5a990d24",
         ),
         "otb-push.py": (
             "91ed5ca9128feed9639beb29531fb32338f7728081f33d32bf19372ecc76ed4b",
             "c03e1a31d84d5c3433164266aa45e3a2139ff7943184a6e12557090493b98775",
             "6fe55573d44b04b1bfc82d13e61babede2c9def116f0b58332593aed6c8aacfd",
+            "3206b398c851fb6598ab819f0c9858c4027253845df5b9e718fe3d8586e07b97",
+            "52496ec0b4e8b0a36f96b3ec7dfa0af8df50c09385396aee70b004ead0d98083",
         ),
         "otb-run.py": (
             "f682561f49cafafe248acf300706a52a09c4b50bda25fd501bf82597a742f77e",
             "0563c5d35148870adef2b102283c8e318d5e7d636610adb662c2ae87f38268d7",
             "d4f343859efcf11fb0ec26b1e63c4a284e0917842d83daab4c9795eb9fbd9959",
+            "36527ca9c0da7c9cf819f9b8b2ab4397cc4e3475b2e74f3efe8bd03d7f3833ca",
+            "e44ee507cad7a064e4cf7824cf439dc7b62f3169fec9ff6ea9548abbafd95f17",
         ),
     }
 
@@ -743,11 +864,11 @@ def prepare_shared_prerequisites():
 
     checksums = {
         "otb-collect.py":
-            "bf6ac6e6fb387688c25bb436ae8fe9d3d527317f29f09cfa19e2503e05c80b58",
+            "837f93d3376b0398958788ec85289daa92e914f571d669301a18884b5a990d24",
         "otb-push.py":
-            "6fe55573d44b04b1bfc82d13e61babede2c9def116f0b58332593aed6c8aacfd",
+            "52496ec0b4e8b0a36f96b3ec7dfa0af8df50c09385396aee70b004ead0d98083",
         "otb-run.py":
-            "d4f343859efcf11fb0ec26b1e63c4a284e0917842d83daab4c9795eb9fbd9959",
+            "e44ee507cad7a064e4cf7824cf439dc7b62f3169fec9ff6ea9548abbafd95f17",
     }
 
     if os.geteuid() != 0:
@@ -797,7 +918,7 @@ def prepare_shared_prerequisites():
             print("Downloading:", name)
 
             with urllib.request.urlopen(
-                base_url + component_download_name(name), timeout=20
+                base_url + name, timeout=20
             ) as response:
                 content = response.read(1024 * 1024 + 1)
 
@@ -885,10 +1006,13 @@ def prepare_collector(plan):
     settings = {
         "chain": plan["chain"],
         "collector": plan["collector"],
+        "network": plan["network"],
+        "chain_id": plan["chain_id"],
+        "network_id": plan["network_id"],
         "ipc": plan["ipc"],
         "output": str(output),
         "token_file": str(token),
-        "collector_app_version": VERSION.split("{", 1)[0]
+        "collector_app_version": VERSION.split("-", 1)[0].split("{", 1)[0]
     }
 
     # Config contains paths and identity, never the token itself.
@@ -974,8 +1098,15 @@ def enroll_collector(plan):
 
     observation = json.loads(observation_path.read_text())
 
+    registry = load_chain_registry()
+    expected = registry.get(plan["chain"])
+
+    if not expected or not isinstance(expected.get("network"), str):
+        raise RuntimeError("Approved network label unavailable")
+
     if (
-        observation.get("network", "").lower() != plan["chain"]
+        not isinstance(observation.get("network"), str)
+        or observation["network"].lower() != expected["network"].lower()
         or observation.get("collector") != plan["collector"]
     ):
         raise RuntimeError("Local observation identity mismatch")
@@ -1151,6 +1282,31 @@ def install_collector():
         print("Installation cancelled.")
         return
 
+    # Upgrade recognized shared software before collector preparation.
+    # Existing component checksums are verified before replacement.
+    shared = Path("/usr/local/lib/otb-collector")
+    components = (
+        "otb-collect.py",
+        "otb-push.py",
+        "otb-run.py"
+    )
+
+    existing = [
+        name for name in components
+        if (shared / name).exists()
+        or (shared / name).is_symlink()
+    ]
+
+    if existing and len(existing) != len(components):
+        raise RuntimeError(
+            "Incomplete shared collector installation; "
+            "manual recovery required before installation"
+        )
+
+    if len(existing) == len(components):
+        if not upgrade_shared_components():
+            return
+
     # Prepare missing dependencies only after confirmation.
     # No central registration has been created yet.
     prepare_shared_prerequisites()
@@ -1243,7 +1399,7 @@ def select_managed_update():
         chain = settings.get("chain")
         collector = settings.get("collector")
 
-        if chain not in NETWORKS:
+        if not valid_chain_identifier(chain):
             continue
 
         if not isinstance(collector, str) or not re.fullmatch(
@@ -1342,7 +1498,7 @@ def update_managed_collector():
         chain = data.get("chain")
         collector = data.get("collector")
 
-        if chain not in NETWORKS or not isinstance(collector, str):
+        if not valid_chain_identifier(chain) or not isinstance(collector, str):
             continue
 
         if not re.fullmatch(r"[A-Za-z0-9_.-]+", collector):
@@ -1466,7 +1622,7 @@ def update_managed_collector():
         # Mark the selected collector with the target version
         # before its test run, then commit only on success.
         updated = dict(settings)
-        updated["collector_app_version"] = VERSION.split("{", 1)[0]
+        updated["collector_app_version"] = VERSION.split("-", 1)[0].split("{", 1)[0]
 
         encoded = (
             json.dumps(updated, indent=2) + "\n"
@@ -1492,7 +1648,7 @@ def update_managed_collector():
 
         if (
             len(local) != 1
-            or local[0].get("collector_app_version") != VERSION.split("{", 1)[0]
+            or local[0].get("collector_app_version") != VERSION.split("-", 1)[0].split("{", 1)[0]
         ):
             raise RuntimeError(
                 "Updated collector version not verified"
@@ -1655,7 +1811,6 @@ def update_collector():
     print("Do not remove legacy files until upload verification passes.")
 
 
-
 def resume_collector():
     import pwd
     import stat
@@ -1664,12 +1819,11 @@ def resume_collector():
         raise SystemExit("Recovery requires sudo")
 
     print("\n===== RESUME COLLECTOR INSTALLATION =====")
-    choices = "/".join(sorted(NETWORKS))
-    chain = input(f"Blockchain ({choices}): ").strip()
+    chain = input("Blockchain identifier: ").strip()
     collector = input("Collector identity: ").strip()
 
-    if chain not in NETWORKS:
-        raise SystemExit("Invalid blockchain")
+    if not valid_chain_identifier(chain):
+        raise SystemExit("Invalid blockchain identifier")
 
     if not re.fullmatch(r"[A-Za-z0-9_.-]+", collector):
         raise SystemExit("Invalid collector identity")
@@ -1682,11 +1836,10 @@ def resume_collector():
     data = Path("/var/lib/otb-collector") / identity
     token = data / "token"
 
-    if not config.is_file() or not token.is_file():
-        raise SystemExit(
-            "STOP: Existing configuration or token missing. "
-            "Do not register this collector again."
-        )
+    if not config.is_file() or not data.is_dir():
+        raise SystemExit("STOP: Prepared installation missing")
+
+    token_exists = token.is_file()
 
     if config.is_symlink() or data.is_symlink() or token.is_symlink():
         raise SystemExit("STOP: Unexpected symbolic link")
@@ -1701,29 +1854,46 @@ def resume_collector():
 
     account = pwd.getpwuid(data.stat().st_uid)
 
-    if (token.stat().st_uid != account.pw_uid
-            or stat.S_IMODE(token.stat().st_mode) != 0o600
-            or stat.S_IMODE(data.stat().st_mode) != 0o700):
-        raise SystemExit("STOP: Credential permissions mismatch")
+    if stat.S_IMODE(data.stat().st_mode) != 0o700:
+        raise SystemExit("STOP: Collector directory permissions mismatch")
 
-    if len(token.read_text().strip()) < 32:
-        raise SystemExit("STOP: Credential is invalid")
+    if token_exists:
+        if (token.stat().st_uid != account.pw_uid
+                or stat.S_IMODE(token.stat().st_mode) != 0o600):
+            raise SystemExit("STOP: Credential permissions mismatch")
+
+        if len(token.read_text().strip()) < 32:
+            raise SystemExit("STOP: Credential is invalid")
 
     item = {
         "user": account.pw_name,
         "ipc": settings["ipc"]
     }
+    registry = load_chain_registry()
+    expected = registry.get(chain)
+
+    if expected is None:
+        raise SystemExit("STOP: Blockchain is not currently approved")
+
     network, error = check_ipc(item)
 
-    if network != NETWORKS[chain]:
-        raise SystemExit("STOP: Geth IPC verification failed: " + str(error))
+    if (
+        error is not None
+        or network != expected["network_id"]
+        or item.get("actual_chain_id") != expected["chain_id"]
+    ):
+        raise SystemExit(
+            "STOP: Geth IPC identity verification failed: " + str(error)
+        )
 
     matches = [
         item for item in discover()
         if item["chain"] == chain
         and item["user"] == account.pw_name
         and item["ipc"] == settings["ipc"]
-        and item["actual_network"] == NETWORKS[chain]
+        and item["actual_network"] == expected["network_id"]
+        and item.get("actual_chain_id") == expected["chain_id"]
+        and item.get("error") is None
         and item["state"] == "active"
     ]
 
@@ -1755,6 +1925,68 @@ def resume_collector():
                 or "User=" + account.pw_name + "\n" not in content
                 or "Unit=" + unit.name not in timer.read_text()):
             raise SystemExit("STOP: Existing systemd units differ")
+    if not token_exists:
+        if unit.exists() or timer.exists():
+            raise SystemExit(
+                "STOP: Units exist without enrollment token"
+            )
+
+        if (
+            settings.get("network", "").lower()
+                != expected["network"].lower()
+            or str(settings.get("chain_id")) != expected["chain_id"]
+            or str(settings.get("network_id")) != expected["network_id"]
+        ):
+            raise SystemExit("STOP: Prepared chain identity mismatch")
+
+        observation_path = data / "observation.json"
+
+        if (observation_path.is_symlink()
+                or not observation_path.is_file()):
+            raise SystemExit("STOP: Prepared observation missing")
+
+        observation = json.loads(observation_path.read_text())
+
+        if (
+            observation.get("network", "").lower()
+                != expected["network"].lower()
+            or observation.get("collector") != collector
+            or not isinstance(observation.get("nodes"), list)
+            or not observation["nodes"]
+            or not isinstance(observation["nodes"][0], dict)
+            or observation["nodes"][0].get("collector") is not True
+        ):
+            raise SystemExit("STOP: Prepared observation mismatch")
+
+        plan = {
+            "chain": chain,
+            "collector": collector,
+            "user": account.pw_name,
+            "data": str(data),
+            "config": str(config),
+            "unit": str(unit),
+            "timer": str(timer),
+            "service": geth_service
+        }
+
+        print("\nPrepared collector verified.")
+        print("No local enrollment token exists.")
+        print("Blockchain:", chain)
+        print("Collector:", collector)
+        print("Geth service:", geth_service)
+        print("This will request a NEW central registration.")
+
+        answer = input(
+            "Confirm no previous registration was issued "
+            "and enroll? [yes/NO]: "
+        ).strip().lower()
+
+        if answer != "yes":
+            print("Recovery cancelled; files preserved.")
+            return
+
+        enroll_collector(plan)
+
     # Existing token, Geth service and any installed
     # systemd units have now been verified.
     # Restore shared prerequisites before changing systemd.
@@ -1816,7 +2048,7 @@ def list_collectors():
             chain = settings["chain"]
             collector = settings["collector"]
 
-            if chain not in NETWORKS:
+            if not isinstance(chain, str) or not re.fullmatch(r"[a-z0-9_-]+", chain):
                 print("Unknown chain:", config.name)
                 continue
 
@@ -1881,7 +2113,7 @@ def uninstall_preview():
             chain = settings["chain"]
             collector = settings["collector"]
 
-            if chain not in NETWORKS:
+            if not isinstance(chain, str) or not re.fullmatch(r"[a-z0-9_-]+", chain):
                 print("Skipped unknown blockchain:", config.name)
                 continue
 
@@ -1987,6 +2219,14 @@ def uninstall_preview():
 
 
 
+def valid_chain_identifier(chain):
+    """Validate a local blockchain identifier independently of the registry."""
+    return (
+        isinstance(chain, str)
+        and re.fullmatch(r"[a-z0-9_-]+", chain) is not None
+    )
+
+
 def validate_managed_collector(item):
     """Validate ownership before permitting collector removal."""
     import configparser
@@ -2011,7 +2251,7 @@ def validate_managed_collector(item):
     service = Path(item["service"])
     timer = Path(item["timer"])
 
-    if chain not in NETWORKS:
+    if not valid_chain_identifier(chain):
         raise RuntimeError("Unsupported blockchain")
 
     collector = identity[len(chain) + 1:]
@@ -2160,7 +2400,7 @@ def validate_installed_collectors():
             chain = settings["chain"]
             collector = settings["collector"]
 
-            if chain not in NETWORKS:
+            if not valid_chain_identifier(chain):
                 raise RuntimeError("Unsupported blockchain")
 
             if not re.fullmatch(r"[A-Za-z0-9_.-]+", collector):
@@ -2444,7 +2684,7 @@ def update_uninstall_transaction(marker, expected_phase, new_phase):
     collector = state.get("collector")
 
     if (
-        chain not in NETWORKS
+        not valid_chain_identifier(chain)
         or not isinstance(collector, str)
         or not re.fullmatch(r"[A-Za-z0-9_.-]+", collector)
         or collector in (".", "..")
@@ -2546,7 +2786,7 @@ def recover_local_uninstall(marker):
     txid = state.get("transaction_id")
 
     if (
-        chain not in NETWORKS
+        not valid_chain_identifier(chain)
         or not isinstance(collector, str)
         or not re.fullmatch(r"[A-Za-z0-9_.-]+", collector)
         or collector in (".", "..")
@@ -2773,7 +3013,7 @@ def finalize_uninstall_transaction(marker):
     txid = state.get("transaction_id")
 
     if (
-        chain not in NETWORKS
+        not valid_chain_identifier(chain)
         or not isinstance(collector, str)
         or not re.fullmatch(r"[A-Za-z0-9_.-]+", collector)
         or collector in (".", "..")
@@ -2830,7 +3070,7 @@ def execute_collector_uninstall(item):
     identity = item["identity"]
     chain = item["chain"]
 
-    if chain not in NETWORKS:
+    if not valid_chain_identifier(chain):
         raise RuntimeError("Unsupported blockchain")
 
     if not identity.startswith(chain + "-"):
@@ -3025,7 +3265,7 @@ def uninstall_collectors():
                 chain = settings["chain"]
                 collector = settings["collector"]
 
-                if chain not in NETWORKS:
+                if not valid_chain_identifier(chain):
                     raise RuntimeError("Unsupported chain")
 
                 if (
@@ -3072,7 +3312,7 @@ def uninstall_collectors():
             collector = state.get("collector")
 
             if (
-                chain not in NETWORKS
+                not valid_chain_identifier(chain)
                 or not isinstance(collector, str)
                 or not re.fullmatch(
                     r"[A-Za-z0-9_.-]+", collector

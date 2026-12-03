@@ -7,15 +7,17 @@ Node Directory.
 
 ## Version
 
-Collector App: v2.0.0
+Collector App: v3.0.0-universal
 
 Supported networks:
 - Altcoinchain (ALT)
 - Etho Protocol (ETHO)
 - Etica (EGAZ)
+- BNB Smart Chain (BSC)
+- Incentiv (CENT)
 
-Installer: v2.0.0{alt,etho,etica}
-Supporting components: v2.0.0{alt,etho,etica}
+Installer: v3.0.0-universal
+Supporting components: v3.0.0-universal
 
 ## Components
 
@@ -37,8 +39,8 @@ Clone the repository:
 
     git clone https://github.com/defotb/collector-app.git
     cd collector-app
-    git checkout v2.0.0
-    sudo python3 otb-install.py --probe
+    git checkout main
+    python3 otb-install.py --probe
     sudo python3 otb-install.py --preflight
     sudo python3 otb-install.py --install
 
@@ -60,11 +62,11 @@ Discover local Geth services:
 
 Interactively prepare installation:
 
-    python3 otb-install.py --plan
+    sudo python3 otb-install.py --plan
 
 Check installation readiness:
 
-    python3 otb-install.py --preflight
+    sudo python3 otb-install.py --preflight
 
 Install and enroll:
 
